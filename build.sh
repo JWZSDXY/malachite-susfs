@@ -23,6 +23,7 @@ TARGET_SUBLEVEL=${TARGET_SUBLEVEL:-115}
 TARGET_LOCAL=${TARGET_LOCAL:--android14-11-gfaa9b1b32a11-ab13269000}
 USE_SUSFS=0
 REJECTS=0
+export LOCALVER="$TARGET_LOCAL"
 
 # 编译者身份/时间对齐原厂 banner（原厂：build-user@build-host，#1 ... Tue Mar 25 14:48:16 UTC 2025）
 export KBUILD_BUILD_USER=${KBUILD_BUILD_USER:-build-user}
@@ -44,15 +45,16 @@ stage_source(){
   fi
   grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) ' "$KROOT/Makefile"
   rm -rf "$KROOT/.git"
-  # 版本串只由 CONFIG_LOCALVERSION 决定：把 setlocalversion 换成只回显它的壳，
-  # 既屏蔽 git/scm 后缀（'-dirty'、'+'、'-g<hash>'），又保留 LOCALVERSION。
+  # 版本串只由 LOCALVER 环境变量决定：把 setlocalversion 换成纯回显壳。
+  # 注意：auto.conf 里的字符串可能不带引号，读文件去猜容易翻车（Run 9 就是这么挂的），
+  # 所以直接从环境变量取，值就是 TARGET_LOCAL。
   cat > "$KROOT/scripts/setlocalversion" <<'EOS'
 #!/bin/sh
-# 只输出 .config 里的 CONFIG_LOCALVERSION，屏蔽 git/scm 自动后缀
-sed -n 's/^CONFIG_LOCALVERSION="\(.*\)"$/\1/p' include/config/auto.conf 2>/dev/null
+# 只回显构建脚本给定的后缀，屏蔽 git/scm 自动后缀（'-dirty'、'+'、'-g<hash>'）
+printf '%s' "${LOCALVER:-}"
 EOS
   chmod +x "$KROOT/scripts/setlocalversion"
-  echo "setlocalversion 已替换为 LOCALVERSION 回显壳"
+  echo "setlocalversion 已替换为 LOCALVER 回显壳（LOCALVER=$LOCALVER）"
 }
 
 stage_ksu(){
