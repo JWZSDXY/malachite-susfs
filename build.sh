@@ -24,6 +24,17 @@ TARGET_LOCAL=${TARGET_LOCAL:--android14-11-gfaa9b1b32a11-ab13269000}
 USE_SUSFS=0
 REJECTS=0
 
+# 编译者身份/时间对齐原厂 banner（原厂：build-user@build-host，#1 ... Tue Mar 25 14:48:16 UTC 2025）
+export KBUILD_BUILD_USER=${KBUILD_BUILD_USER:-build-user}
+export KBUILD_BUILD_HOST=${KBUILD_BUILD_HOST:-build-host}
+export KBUILD_BUILD_VERSION=${KBUILD_BUILD_VERSION:-1}
+export KBUILD_BUILD_TIMESTAMP=${KBUILD_BUILD_TIMESTAMP:-"Tue Mar 25 14:48:16 UTC 2025"}
+
+# 编译器版本串也照抄原厂：banner 里 (Android (...) clang version 17.0.2 (...), LLD 17.0.2)
+# 这一段就是 Makefile 的 CC_VERSION_TEXT，用命令行覆盖即可，不必真去搞 AOSP clang r487747c
+CC_TEXT=${CC_TEXT:-'Android (10087095, +pgo, +bolt, +lto, -mlgo, based on r487747c) clang version 17.0.2 (https://android.googlesource.com/toolchain/llvm-project d9f89f4d16663d5012e5c09495f3b30ece3d2362), LLD 17.0.2'}
+export CC_VERSION_TEXT="$CC_TEXT"
+
 log(){ echo -e "\n==== $* ===="; }
 
 stage_source(){
@@ -33,10 +44,15 @@ stage_source(){
   fi
   grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) ' "$KROOT/Makefile"
   rm -rf "$KROOT/.git"
-  # 版本串只由 CONFIG_LOCALVERSION 决定，杜绝 '+' 或 git 后缀
-  printf '#!/bin/sh\nexit 0\n' > "$KROOT/scripts/setlocalversion"
+  # 版本串只由 CONFIG_LOCALVERSION 决定：把 setlocalversion 换成只回显它的壳，
+  # 既屏蔽 git/scm 后缀（'-dirty'、'+'、'-g<hash>'），又保留 LOCALVERSION。
+  cat > "$KROOT/scripts/setlocalversion" <<'EOS'
+#!/bin/sh
+# 只输出 .config 里的 CONFIG_LOCALVERSION，屏蔽 git/scm 自动后缀
+sed -n 's/^CONFIG_LOCALVERSION="\(.*\)"$/\1/p' include/config/auto.conf 2>/dev/null
+EOS
   chmod +x "$KROOT/scripts/setlocalversion"
-  echo "setlocalversion 已置空"
+  echo "setlocalversion 已替换为 LOCALVERSION 回显壳"
 }
 
 stage_ksu(){
@@ -133,6 +149,13 @@ stage_config(){
   make ARCH=arm64 LLVM=1 olddefconfig >/dev/null
 
   echo "kernelrelease: $(make -s ARCH=arm64 LLVM=1 kernelrelease)"
+  want="6.1.${TARGET_SUBLEVEL}${TARGET_LOCAL}"
+  got="$(make -s ARCH=arm64 LLVM=1 kernelrelease)"
+  if [ "$got" != "$want" ]; then
+    echo "!! 版本串不符：期望 $want，实际 $got（会泄露出自编译，必须修）"
+    exit 1
+  fi
+  echo "版本串与原厂一致：$got"
   grep -E '^CONFIG_(MODVERSIONS|LOCALVERSION|TRIM_UNUSED_KSYMS|CFI_CLANG|KSU|KSU_SUSFS)' .config || true
 }
 
@@ -159,7 +182,8 @@ stage_build(){
   # 完整日志必须落盘：只 tail 会把真正的报错吞掉（并行编译的报错可能很早出现）
   set +e
   # -k：一次编译把所有报错都吐出来，避免"改一个坑、再等十分钟、再发现下一个坑"
-  make -k -j"$(nproc)" ARCH=arm64 LLVM=1 Image > /tmp/build.log 2>&1
+  # CC_VERSION_TEXT 走命令行覆盖，确保 include/generated/compile.h 里的编译器串 = 原厂
+  make -k -j"$(nproc)" ARCH=arm64 LLVM=1 CC_VERSION_TEXT="$CC_TEXT" Image > /tmp/build.log 2>&1
   rc=$?
   set -e
   cp /tmp/build.log "$WORK/out/build.log"
@@ -171,7 +195,17 @@ stage_build(){
   fi
   ls -lh arch/arm64/boot/Image
   echo "--- 版本串自检 ---"
-  strings arch/arm64/boot/Image | grep -m1 '^Linux version' || true
+  get_banner(){ grep -a -o 'Linux version [^[:cntrl:]]*' arch/arm64/boot/Image | head -1; }
+  get_banner || true
+  EXPECTED='Linux version 6.1.115-android14-11-gfaa9b1b32a11-ab13269000 (build-user@build-host) (Android (10087095, +pgo, +bolt, +lto, -mlgo, based on r487747c) clang version 17.0.2 (https://android.googlesource.com/toolchain/llvm-project d9f89f4d16663d5012e5c09495f3b30ece3d2362), LLD 17.0.2) #1 SMP PREEMPT Tue Mar 25 14:48:16 UTC 2025'
+  ACTUAL="$(get_banner)"
+  if [ "$ACTUAL" = "$EXPECTED" ]; then
+    echo "banner 与原厂逐字节一致（$(printf '%s' "$ACTUAL" | wc -c) 字节）"
+  else
+    echo "!! banner 与原厂不一致："
+    echo "  期望: $EXPECTED"
+    echo "  实际: $ACTUAL"
+  fi
 }
 
 stage_out(){
