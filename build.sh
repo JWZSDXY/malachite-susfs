@@ -87,6 +87,18 @@ stage_susfs(){
   done
   REJECTS=$( (cd "$KROOT" && find . -name '*.rej' | wc -l) )
 
+  # GKI 专属宏兼容：susfs 上游补丁在 open_redirect 分支里用了 VMA_PAD_START()，
+  # 那是 Google GKI 的「VMA padding」特性宏（alps/小米树没有该特性，全树搜不到定义）。
+  # 无 padding 的内核里，映射区间就是 vm_start..vm_end，故等价替换。
+  if grep -q "VMA_PAD_START" "$KROOT/fs/proc/task_mmu.c" 2>/dev/null; then
+    sed -i 's/end = VMA_PAD_START(vma);/end = vma->vm_end;/' "$KROOT/fs/proc/task_mmu.c"
+    echo "已替换 VMA_PAD_START -> vma->vm_end（GKI 专属宏）"
+  fi
+  if grep -rn "VMA_PAD_START" "$KROOT/fs" "$KROOT/mm" 2>/dev/null | head -3 | grep -q .; then
+    echo "!! 仍有 VMA_PAD_START 残留"
+    grep -rn "VMA_PAD_START" "$KROOT/fs" "$KROOT/mm" | head -3
+  fi
+
   # susfs_def.h 必须存在，否则 namespace.c 编不过
   if [ -f "$KROOT/include/linux/susfs_def.h" ] && [ -f "$KROOT/fs/susfs.c" ]; then USE_SUSFS=1; fi
   set -e
@@ -146,14 +158,15 @@ stage_build(){
   mkdir -p "$WORK/out"
   # 完整日志必须落盘：只 tail 会把真正的报错吞掉（并行编译的报错可能很早出现）
   set +e
-  make -j"$(nproc)" ARCH=arm64 LLVM=1 Image > /tmp/build.log 2>&1
+  # -k：一次编译把所有报错都吐出来，避免"改一个坑、再等十分钟、再发现下一个坑"
+  make -k -j"$(nproc)" ARCH=arm64 LLVM=1 Image > /tmp/build.log 2>&1
   rc=$?
   set -e
   cp /tmp/build.log "$WORK/out/build.log"
   tail -25 /tmp/build.log
   if [ "$rc" -ne 0 ]; then
-    echo "!! 编译失败，抽取真实错误："
-    grep -n -E "error:|Error [0-9]|undefined reference|No rule to make|fatal error" /tmp/build.log | head -40
+    echo "!! 编译失败，抽取真实错误（去重）："
+    grep -h -E "error:|fatal error|undefined reference|No rule to make" /tmp/build.log | sed 's/^[[:space:]]*//' | sort -u | head -60
     exit 1
   fi
   ls -lh arch/arm64/boot/Image
