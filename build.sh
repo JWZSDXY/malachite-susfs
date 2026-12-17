@@ -185,6 +185,20 @@ stage_build(){
   set +e
   # -k：一次编译把所有报错都吐出来，避免"改一个坑、再等十分钟、再发现下一个坑"
   # CC_VERSION_TEXT 走命令行覆盖，确保 include/generated/compile.h 里的编译器串 = 原厂
+  # mkcompile_h 还会把 $(LD) --version 的最后一段拼进 banner（", LLD 17.0.6"），
+  # 所以给 ld.lld 套一层只改 --version 输出的壳，其余参数原样透传。
+  REAL_LD="$(command -v ld.lld || true)"
+  if [ -n "$REAL_LD" ]; then
+    mkdir -p "$HOME/wrap"
+    cat > "$HOME/wrap/ld.lld" <<EOS
+#!/bin/sh
+if [ "\$1" = "--version" ]; then echo "LLD 17.0.2"; exit 0; fi
+exec "$REAL_LD" "\$@"
+EOS
+    chmod +x "$HOME/wrap/ld.lld"
+    export PATH="$HOME/wrap:$PATH"
+    echo "ld.lld 版本串已伪装为 LLD 17.0.2（真实: $REAL_LD）"
+  fi
   make -k -j"$(nproc)" ARCH=arm64 LLVM=1 CC_VERSION_TEXT="$CC_TEXT" Image > /tmp/build.log 2>&1
   rc=$?
   set -e
