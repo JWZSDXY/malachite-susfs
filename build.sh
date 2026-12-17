@@ -143,7 +143,19 @@ stage_quickcheck(){
 stage_build(){
   log "6/7 全量编译 Image"
   cd "$KROOT"
-  make -j"$(nproc)" ARCH=arm64 LLVM=1 Image 2>&1 | tail -40
+  mkdir -p "$WORK/out"
+  # 完整日志必须落盘：只 tail 会把真正的报错吞掉（并行编译的报错可能很早出现）
+  set +e
+  make -j"$(nproc)" ARCH=arm64 LLVM=1 Image > /tmp/build.log 2>&1
+  rc=$?
+  set -e
+  cp /tmp/build.log "$WORK/out/build.log"
+  tail -25 /tmp/build.log
+  if [ "$rc" -ne 0 ]; then
+    echo "!! 编译失败，抽取真实错误："
+    grep -n -E "error:|Error [0-9]|undefined reference|No rule to make|fatal error" /tmp/build.log | head -40
+    exit 1
+  fi
   ls -lh arch/arm64/boot/Image
   echo "--- 版本串自检 ---"
   strings arch/arm64/boot/Image | grep -m1 '^Linux version' || true
