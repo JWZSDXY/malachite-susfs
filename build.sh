@@ -18,7 +18,7 @@ KROOT=$WORK/linux
 BRANCH=${BRANCH:-malachite-u-oss}
 SUSFS_BRANCH=${SUSFS_BRANCH:-gki-android14-6.1}
 KSU_REPO=${KSU_REPO:-https://github.com/ReSukiSU/ReSukiSU}
-KSU_REF=${KSU_REF:-main}
+KSU_REF=${KSU_REF:-963810b}   # 固定到验证过的提交，避免上游 HEAD 变动导致不可复现
 TARGET_SUBLEVEL=${TARGET_SUBLEVEL:-115}
 TARGET_LOCAL=${TARGET_LOCAL:--android14-11-gfaa9b1b32a11-ab13269000}
 USE_SUSFS=0
@@ -125,12 +125,17 @@ stage_config(){
 }
 
 stage_quickcheck(){
-  log "5/7 快检：只编译被补丁改到的对象"
+  log "5/7 快检：先生成头文件，再编 susfs 与整个驱动目录"
   cd "$KROOT"
-  make -j"$(nproc)" ARCH=arm64 LLVM=1 \
-    fs/susfs.o drivers/kernelsu/core/init.o drivers/kernelsu/feature/selinux_hide/selinux_hide_susfs.o \
-    > /tmp/qc.log 2>&1 || { echo "!! 快检失败"; tail -80 /tmp/qc.log; exit 1; }
-  echo "快检通过"
+  # prepare 会生成 flask.h / asm-offsets.h 等"编译产物里的头文件"，
+  # 不先生成的话单编任何对象都会假报 'flask.h' not found。
+  make -j"$(nproc)" ARCH=arm64 LLVM=1 prepare > /tmp/prep.log 2>&1 \
+    || { echo "!! prepare 失败"; tail -60 /tmp/prep.log; exit 1; }
+  # 注意：只编真正的编译单元。selinux_hide_susfs.c 开头写明
+  # "MUST be include by selinux_hide.c"，单独编必然报未声明标识符（不代表有错）。
+  make -j"$(nproc)" ARCH=arm64 LLVM=1 fs/susfs.o drivers/kernelsu/ > /tmp/qc.log 2>&1 \
+    || { echo "!! 快检失败"; grep -E 'error|Error|错误' /tmp/qc.log | head -30; tail -40 /tmp/qc.log; exit 1; }
+  echo "快检通过：susfs.o + 整个 kernelsu 驱动目录编译成功"
 }
 
 stage_build(){
