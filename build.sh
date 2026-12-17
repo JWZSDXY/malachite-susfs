@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
-# malachite (Redmi Note 14 Pro 5G / MT6788) 6.1 内核：SukiSU-Nova + SUSFS，面向"隐藏性最好"
+# malachite (Redmi Note 14 Pro 5G / MT6788) 6.1 内核：ReSukiSU(原生 SUSFS) + SUSFS 内核补丁
 #
-# 设计原则（每一条都是为了少留痕迹，见 README 的"泄露模型"）：
-#   1. 版本串与原厂逐字节一致（setlocalversion 直接neutered，杜绝 '+'/git 后缀）
-#   2. 编译配置 = 设备 /proc/config.gz 原样，只动"必须动"的几项
+# 为什么用 ReSukiSU 而不是 SukiSU-Nova 驱动：
+#   susfs4ksu 的 KernelSU 侧补丁是照着官方 KernelSU 生成的（实测 0 个 hunk 失败），
+#   而 SukiSU-Nova 的树已经分叉（syscall_hook_manager/lsm_hook/app_profile 等），实测 11 个 hunk 失败。
+#   ReSukiSU 把 SUSFS 集成直接写进驱动（feature/selinux_hide_susfs.c 等），不需要再打 KSU 侧补丁。
+#
+# 设计原则（见 README 泄露模型）：
+#   1. 版本串与原厂逐字节一致（setlocalversion 置空）
+#   2. 编译配置 = 设备 /proc/config.gz 原样，只动必须动的项
 #   3. SUSFS 全套开关打开；MNT_ID_REORDER 关闭（non-GKI 会 bootloop）
-#   4. 打完补丁先单文件编译 touched 对象，几十秒内暴露冲突，不浪费 20 分钟全量编译
+#   4. 打完补丁先单文件快检，几十秒暴露冲突
 set -euo pipefail
 
 WORK=${WORK:-$(pwd)}
 KROOT=$WORK/linux
 BRANCH=${BRANCH:-malachite-u-oss}
 SUSFS_BRANCH=${SUSFS_BRANCH:-gki-android14-6.1}
-KSU_REPO=${KSU_REPO:-https://github.com/SukiSU-Nova/SukiSU-Nova}
+KSU_REPO=${KSU_REPO:-https://github.com/ReSukiSU/ReSukiSU}
 KSU_REF=${KSU_REF:-main}
 TARGET_SUBLEVEL=${TARGET_SUBLEVEL:-115}
 TARGET_LOCAL=${TARGET_LOCAL:--android14-11-gfaa9b1b32a11-ab13269000}
@@ -27,21 +32,21 @@ stage_source(){
     git clone --depth 1 -b "$BRANCH" https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git "$KROOT"
   fi
   grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) ' "$KROOT/Makefile"
-  rm -rf "$KROOT/.git"          # 否则 Kbuild 会给版本串加 '+' 或 git 后缀
-  # 彻底钉死版本串来源
+  rm -rf "$KROOT/.git"
+  # 版本串只由 CONFIG_LOCALVERSION 决定，杜绝 '+' 或 git 后缀
   printf '#!/bin/sh\nexit 0\n' > "$KROOT/scripts/setlocalversion"
   chmod +x "$KROOT/scripts/setlocalversion"
   echo "setlocalversion 已置空"
 }
 
 stage_ksu(){
-  log "2/7 集成 SukiSU-Nova 驱动 ($KSU_REF)"
-  # setup.sh 里硬编码了作者自建 git 服务器，CI 连不上：先自己从 GitHub 克隆好
+  log "2/7 集成 ReSukiSU 驱动（自带 SUSFS 集成）"
   if [ ! -d "$KROOT/KernelSU" ]; then
     git clone "$KSU_REPO.git" "$KROOT/KernelSU"
   fi
-  ( cd "$KROOT/KernelSU" && git fetch --unshallow 2>/dev/null || true; git checkout "$KSU_REF" 2>/dev/null || true )
-  ( cd "$KROOT" && sh "$KROOT/KernelSU/kernel/setup.sh" "$KSU_REF" ) || true
+  ( cd "$KROOT/KernelSU" && git checkout "$KSU_REF" 2>/dev/null || true )
+  # 复用其 setup.sh 只做"接线"（软链 + Kbuild/Kconfig 注册），它自带的 clone 地址在本仓库里指向自己
+  ( cd "$KROOT" && sh "$KROOT/KernelSU/kernel/setup.sh" main ) || true
   if [ ! -e "$KROOT/drivers/kernelsu" ]; then
     echo "!! setup.sh 未建立软链，手工接管"
     ln -sf ../KernelSU/kernel "$KROOT/drivers/kernelsu"
@@ -50,45 +55,40 @@ stage_ksu(){
   fi
   ls -l "$KROOT/drivers/kernelsu"
   git -C "$KROOT/KernelSU" log -1 --oneline || true
-}
-
-# 打补丁：git apply -3 能自动吃上下文漂移；失败再退回 patch -F3
-apply_patch(){
-  local dir=$1 pat=$2 name=$3
-  ( cd "$dir" && git apply --3way "$pat" ) 2>/tmp/ap.log && { echo "[+] $name: git apply -3 成功"; return 0; }
-  ( cd "$dir" && patch -p1 -F3 --forward < "$pat" ) >/tmp/ap2.log 2>&1 && { echo "[+] $name: patch -F3 成功"; return 0; }
-  local n
-  n=$( (cd "$dir" && find . -name '*.rej' | wc -l) )
-  echo "!! $name: 仍有 $n 个 hunk 被拒"
-  ( cd "$dir" && find . -name '*.rej' | head -10 )
-  grep -E 'FAILED|error:' /tmp/ap.log /tmp/ap2.log | head -20 || true
-  REJECTS=$((REJECTS + n))
-  return 1
+  echo "--- 驱动自带 SUSFS 痕迹 ---"
+  grep -rl "susfs" "$KROOT/KernelSU/kernel" --include=*.c --include=*.h 2>/dev/null | head -8 || true
 }
 
 stage_susfs(){
-  log "3/7 应用 SUSFS 补丁 ($SUSFS_BRANCH)"
+  log "3/7 打 SUSFS 内核补丁 ($SUSFS_BRANCH)"
   set +e
   rm -rf /tmp/susfs
   git clone --depth 1 -b "$SUSFS_BRANCH" https://gitlab.com/simonpunk/susfs4ksu.git /tmp/susfs
   if [ ! -d /tmp/susfs/kernel_patches ]; then
-    echo "!! SUSFS 仓库拉取失败，本轮只出 SukiSU 内核"; set -e; return 0
+    echo "!! SUSFS 仓库拉取失败，本轮只出 ReSukiSU 内核"; set -e; return 0
   fi
-  ls /tmp/susfs/kernel_patches /tmp/susfs/kernel_patches/KernelSU
 
-  local kp npat ok=1
-  kp=$(ls /tmp/susfs/kernel_patches/KernelSU/*.patch 2>/dev/null | head -1)
-  npat=$(ls /tmp/susfs/kernel_patches/50_add_susfs_in_*.patch 2>/dev/null | head -1)
-  [ -n "${kp:-}" ] || { echo "!! 缺 KernelSU 侧补丁"; set -e; return 0; }
-  [ -n "${npat:-}" ] || { echo "!! 缺内核侧补丁"; set -e; return 0; }
-
-  apply_patch "$KROOT/KernelSU" "$kp" "KernelSU 侧" || ok=0
   cp /tmp/susfs/kernel_patches/fs/susfs.c "$KROOT/fs/" 2>/dev/null
   mkdir -p "$KROOT/include/linux"
   cp /tmp/susfs/kernel_patches/include/linux/*.h "$KROOT/include/linux/" 2>/dev/null
-  apply_patch "$KROOT" "$npat" "内核侧" || ok=0
 
-  if [ "$ok" = 1 ] && [ "$REJECTS" = 0 ]; then USE_SUSFS=1; fi
+  local npat
+  npat=$(ls /tmp/susfs/kernel_patches/50_add_susfs_in_*.patch 2>/dev/null | head -1)
+  [ -n "${npat:-}" ] || { echo "!! 缺内核侧补丁"; set -e; return 0; }
+  ( cd "$KROOT" && patch -p1 -F3 --forward < "$npat" ) > /tmp/kp.log 2>&1
+  REJECTS=$( (cd "$KROOT" && find . -name '*.rej' | wc -l) )
+  echo "上游补丁被拒 hunk 数: $REJECTS（已知只有 fs/namespace.c 的 #1，由 patches/ 修掉）"
+
+  # 打我们自己的修补补丁
+  for f in "$WORK"/patches/*.patch; do
+    [ -e "$f" ] || continue
+    echo "应用 $f"
+    ( cd "$KROOT" && patch -p1 -F3 --forward < "$f" ) || echo "!! $f 应用失败"
+  done
+  REJECTS=$( (cd "$KROOT" && find . -name '*.rej' | wc -l) )
+
+  # susfs_def.h 必须存在，否则 namespace.c 编不过
+  if [ -f "$KROOT/include/linux/susfs_def.h" ] && [ -f "$KROOT/fs/susfs.c" ]; then USE_SUSFS=1; fi
   set -e
   echo "USE_SUSFS=$USE_SUSFS REJECTS=$REJECTS"
 }
@@ -101,7 +101,6 @@ stage_config(){
   sed -i 's|^CONFIG_LOCALVERSION_AUTO=y|# CONFIG_LOCALVERSION_AUTO is not set|' "$KROOT/.config"
   # 只出 Image：不能裁符号，原厂 245 个 .ko 全靠它
   sed -i 's|^CONFIG_TRIM_UNUSED_KSYMS=y|# CONFIG_TRIM_UNUSED_KSYMS is not set|' "$KROOT/.config"
-  # CI 空间：去掉调试信息（不动 ABI/vermagic）
   for k in DEBUG_INFO DEBUG_INFO_DWARF4 DEBUG_INFO_BTF DEBUG_INFO_BTF_MODULES; do
     sed -i "s|^CONFIG_${k}=y|# CONFIG_${k} is not set|" "$KROOT/.config"
   done
@@ -126,11 +125,11 @@ stage_config(){
 }
 
 stage_quickcheck(){
-  log "5/7 快检：只编译被补丁改到的对象（几十秒暴露冲突）"
+  log "5/7 快检：只编译被补丁改到的对象"
   cd "$KROOT"
   make -j"$(nproc)" ARCH=arm64 LLVM=1 \
-    fs/susfs.o drivers/kernelsu/core/init.o drivers/kernelsu/runtime/ksud_integration.o \
-    > /tmp/qc.log 2>&1 || { echo "!! 快检失败"; tail -60 /tmp/qc.log; exit 1; }
+    fs/susfs.o drivers/kernelsu/core/init.o drivers/kernelsu/feature/selinux_hide/selinux_hide_susfs.o \
+    > /tmp/qc.log 2>&1 || { echo "!! 快检失败"; tail -80 /tmp/qc.log; exit 1; }
   echo "快检通过"
 }
 
