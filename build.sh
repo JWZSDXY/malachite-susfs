@@ -32,8 +32,9 @@ export KBUILD_BUILD_VERSION=${KBUILD_BUILD_VERSION:-1}
 export KBUILD_BUILD_TIMESTAMP=${KBUILD_BUILD_TIMESTAMP:-"Tue Mar 25 14:48:16 UTC 2025"}
 
 # 编译器版本串也照抄原厂：banner 里 (Android (...) clang version 17.0.2 (...), LLD 17.0.2)
-# 这一段就是 Makefile 的 CC_VERSION_TEXT，用命令行覆盖即可，不必真去搞 AOSP clang r487747c
-CC_TEXT=${CC_TEXT:-'Android (10087095, +pgo, +bolt, +lto, -mlgo, based on r487747c) clang version 17.0.2 (https://android.googlesource.com/toolchain/llvm-project d9f89f4d16663d5012e5c09495f3b30ece3d2362), LLD 17.0.2'}
+# 前一段是 Makefile 的 CC_VERSION_TEXT（对应 CONFIG_CC_VERSION_TEXT）；
+# 注意不要在这里带 ", LLD x.y.z"，那一段由 mkcompile_h 用 `$LD -v` 自己拼（见下面 ld.lld 壳）。
+CC_TEXT=${CC_TEXT:-'Android (10087095, +pgo, +bolt, +lto, -mlgo, based on r487747c) clang version 17.0.2 (https://android.googlesource.com/toolchain/llvm-project d9f89f4d16663d5012e5c09495f3b30ece3d2362)'}
 export CC_VERSION_TEXT="$CC_TEXT"
 
 log(){ echo -e "\n==== $* ===="; }
@@ -185,14 +186,16 @@ stage_build(){
   set +e
   # -k：一次编译把所有报错都吐出来，避免"改一个坑、再等十分钟、再发现下一个坑"
   # CC_VERSION_TEXT 走命令行覆盖，确保 include/generated/compile.h 里的编译器串 = 原厂
-  # mkcompile_h 还会把 $(LD) --version 的最后一段拼进 banner（", LLD 17.0.6"），
-  # 所以给 ld.lld 套一层只改 --version 输出的壳，其余参数原样透传。
+  # mkcompile_h 用 `$LD -v` 取链接器版本拼进 banner（", LLD 17.0.6"），
+  # 所以给 ld.lld 套一层只改 -v/--version 输出的壳，其余参数原样透传。
   REAL_LD="$(command -v ld.lld || true)"
   if [ -n "$REAL_LD" ]; then
     mkdir -p "$HOME/wrap"
     cat > "$HOME/wrap/ld.lld" <<EOS
 #!/bin/sh
-if [ "\$1" = "--version" ]; then echo "LLD 17.0.2"; exit 0; fi
+case "\$1" in
+  -v|--version) echo "LLD 17.0.2 (compatible with GNU linkers)"; exit 0 ;;
+esac
 exec "$REAL_LD" "\$@"
 EOS
     chmod +x "$HOME/wrap/ld.lld"
