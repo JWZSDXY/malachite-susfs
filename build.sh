@@ -125,17 +125,19 @@ stage_config(){
 }
 
 stage_quickcheck(){
-  log "5/7 快检：先生成头文件，再编 susfs 与整个驱动目录"
+  log "5/7 快检：先生成 flask.h，再编 susfs 与整个驱动目录"
   cd "$KROOT"
-  # prepare 会生成 flask.h / asm-offsets.h 等"编译产物里的头文件"，
-  # 不先生成的话单编任何对象都会假报 'flask.h' not found。
-  make -j"$(nproc)" ARCH=arm64 LLVM=1 prepare > /tmp/prep.log 2>&1 \
-    || { echo "!! prepare 失败"; tail -60 /tmp/prep.log; exit 1; }
-  # 注意：只编真正的编译单元。selinux_hide_susfs.c 开头写明
-  # "MUST be include by selinux_hide.c"，单独编必然报未声明标识符（不代表有错）。
+  # flask.h / av_permissions.h 是 security/selinux 目录自己的生成物（genheaders），
+  # `make prepare` 不生成它；而 kernelsu 驱动 include 了 security/selinux/ss/policydb.h，
+  # 依赖 flask.h。所以必须先编一遍 security/selinux/，顺带也消除全量并行编译的竞态。
+  make -j"$(nproc)" ARCH=arm64 LLVM=1 security/selinux/ > /tmp/qc0.log 2>&1 \
+    || { echo "!! security/selinux 编译失败"; grep -E 'error|Error' /tmp/qc0.log | head -20; exit 1; }
+  ls -l security/selinux/flask.h
+  # 注意：selinux_hide_susfs.c 开头写明 "MUST be include by selinux_hide.c"，
+  # 它不是独立编译单元，只能通过 drivers/kernelsu/ 目录整体编译来验证。
   make -j"$(nproc)" ARCH=arm64 LLVM=1 fs/susfs.o drivers/kernelsu/ > /tmp/qc.log 2>&1 \
-    || { echo "!! 快检失败"; grep -E 'error|Error|错误' /tmp/qc.log | head -30; tail -40 /tmp/qc.log; exit 1; }
-  echo "快检通过：susfs.o + 整个 kernelsu 驱动目录编译成功"
+    || { echo "!! 快检失败"; grep -E 'error|Error' /tmp/qc.log | head -30; tail -40 /tmp/qc.log; exit 1; }
+  echo "快检通过：flask.h 就绪 + susfs.o + 整个 kernelsu 驱动目录编译成功"
 }
 
 stage_build(){
