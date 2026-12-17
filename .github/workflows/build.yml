@@ -1,0 +1,52 @@
+name: build-malachite-susfs
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          sudo apt-get clean
+          df -h /
+
+      - name: deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev zip unzip cpio rsync python3 git curl xz-utils libxml2 libedit2
+
+      - name: clang
+        run: |
+          curl -L --retry 3 -o clang.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-17.0.6/clang+llvm-17.0.6-x86_64-linux-gnu-ubuntu-22.04.tar.xz
+          mkdir -p $HOME/clang
+          tar xf clang.tar.xz -C $HOME/clang --strip-components=1
+          $HOME/clang/bin/clang --version
+          ldd $HOME/clang/bin/ld.lld | grep -i "not found" || echo "lld 依赖齐全"
+
+      - name: build
+        env:
+          PATH: /home/runner/clang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        run: |
+          chmod +x build.sh
+          set -o pipefail
+          bash build.sh 2>&1 | tee build.log
+
+      - name: collect
+        if: always()
+        run: |
+          cp -v build.log out/ 2>/dev/null || true
+          tail -n 80 build.log || true
+          ls -lh out 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernel-artifacts
+          path: out/
+          retention-days: 7
